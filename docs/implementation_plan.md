@@ -3,7 +3,7 @@
 ## Goal
 Enable Enterprise-grade Quick Commerce by strictly bounding a user session to a single warehouse context. This eliminates "Impossible Routes" and guarantees 100% fulfillability at checkout.
 
-## User Review Required
+## Review Required
 > [!IMPORTANT]  
 > **Invariant**: Once a cart is bound to a `warehouseId`, all subsequent operations (listing, cart, checkout) **MUST** validate against this same ID. No "Hybrid Carts" allowed.
 

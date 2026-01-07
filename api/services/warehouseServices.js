@@ -30,6 +30,14 @@ const addWarehouseUser = async (payload) => {
         capacity: payload?.capacity,
         contactNo: payload?.contactNo,
         country: payload?.country,
+
+        // Quick Commerce
+        type: payload?.type || "standard",
+        isQuickEnabled: payload?.isQuickEnabled || false,
+        latitude: payload?.latitude,
+        longitude: payload?.longitude,
+        startTime: payload?.startTime,
+        endTime: payload?.endTime,
       };
       const result = await warehouse.create(data);
       if (result) {
@@ -96,6 +104,14 @@ const updateWarehouseUser = async (params, payload) => {
         contactNo: payload?.contactNo,
         country: payload?.country,
         updatedAt: new Date(),
+
+        // Quick Commerce
+        type: payload?.type,
+        isQuickEnabled: payload?.isQuickEnabled,
+        latitude: payload?.latitude,
+        longitude: payload?.longitude,
+        startTime: payload?.startTime,
+        endTime: payload?.endTime,
       };
       const result = await isWarehouseExist.update(data);
       if (result) {
