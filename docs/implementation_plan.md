@@ -1,67 +1,54 @@
-# Implementation Plan: Quick Commerce Integration
+# Implementation Plan: Quick Commerce (Store Locking Strategy)
 
 ## Goal
-Enable "Quick Delivery" (Hyperlocal) alongside the existing "Standard Delivery" model. The system will determine eligibility based on the user's location relative to "Quick Commerce" warehouses and inventory availability.
+Enable Enterprise-grade Quick Commerce by strictly bounding a user session to a single warehouse context. This eliminates "Impossible Routes" and guarantees 100% fulfillability at checkout.
 
 ## User Review Required
 > [!IMPORTANT]  
-> **Geospatial Data**: We will need to store Latitude/Longitude for Warehouses to perform radius checks. Ensure the frontend can provide User's Lat/Long or accurate Pincode for mapping.
+> **Invariant**: Once a cart is bound to a `warehouseId`, all subsequent operations (listing, cart, checkout) **MUST** validate against this same ID. No "Hybrid Carts" allowed.
 
 > [!WARNING]  
-> **Order Splitting**: If a cart contains both "Quick" and "Standard" items, they may need to be split into separate shipments or orders. For this MVP, we will treat them as separate Shipments within the same Order structure, leveraging the existing `order_items` flexibility.
+> **Checkout Failure**: If stock runs out during the session, the checkout will fail gracefully. We explicitly do **not** attempt separate shipments or dynamic rerouting in this MVP to preserve data integrity.
 
 ## Proposed Changes
 
-### 1. Database Schema Updates
+### 1. Database Schema (Phase 1)
 #### [MODIFY] [warehouseModel.js](file:///d:/LF-Backend/api/models/warehouseModel.js)
-- Add `type`: ENUM('standard', 'quick_commerce') - Default 'standard'.
-- Add `latitude`: FLOAT.
-- Add `longitude`: FLOAT.
-- Add `deliveryRadius`: INTEGER (in km, e.g., 5, 10).
-- Add `startTime`, `endTime`: TIME (for operating hours).
+- `type`: ENUM('standard', 'quick_commerce')
+- `isQuickEnabled`: BOOLEAN
+- `latitude`, `longitude`, `deliveryRadius`
 
 #### [MODIFY] [ordersModel.js](file:///d:/LF-Backend/api/models/ordersModel.js)
-- Add `fulfillmentMode`: ENUM('standard', 'quick', 'hybrid') - Default 'standard'.
+- `fulfillmentMode`: ENUM('standard', 'quick')
+- `warehouseId`: INTEGER (The single source of truth for execution)
 
-### 2. Serviceability & Inventory Logic
-#### [NEW] [geoUtils.js](file:///d:/LF-Backend/api/utils/geoUtils.js)
-- Implement `calculateDistance(lat1, lon1, lat2, lon2)` using Haversine formula.
+### 2. Core Logic & Safety (Phase 2 & 3)
+#### [NEW] [serviceIntegrationController.js](file:///d:/LF-Backend/api/controllers/serviceIntegrationController.js)
+- **Endpoint**: `POST /service-availability/quick`
+- **Output**: Returns the *Single Best* `warehouseId`.
+- **Selection Strategy:** Proximity first, Stock hard constraint.
+- **Security Check**: Backend treats this ID as a hint but validates it against the User's Lat/Long on *every* request.
 
-#### [MODIFY] [serviceIntegrationController.js](file:///d:/LF-Backend/api/controllers/serviceIntegrationController.js)
-- **New Endpoint**: `POST /service-availability/hyperlocal`
-- **Input**: User Lat/Long + Cart Items.
-- **Logic**:
-    1. Find all active `quick_commerce` warehouses.
-    2. Filter warehouses within `deliveryRadius` of user.
-    3. Check if requested items are in stock at these specific "nearby" warehouses.
-    4. Return `eligible: true/false` and `estimatedTime`.
+#### [MODIFY] [cartController.js](file:///d:/LF-Backend/api/controllers/cartController.js)
+- **Session Locking**: 
+    - On `addToCart`: Check if Cart is empty.
+    - If Empty: Set `cart.warehouseId = request.warehouseId`.
+    - If Not Empty: Verify `cart.warehouseId === request.warehouseId`. If mismatch -> **409 Conflict**.
 
-### 3. Order Processing Flow
+### 3. Order Processing (Phase 4)
 #### [MODIFY] [orderMngServices.js](file:///d:/LF-Backend/api/services/orderMngServices.js)
-- In `placeOrderUser`:
-    - Check the `fulfillmentMode` from the request.
-    - If `quick`, assign the specific `warehouseId` (Hyperlocal store) to the `order_items`.
-    - Skip standard Shiprocket flow if using a different Quick Commerce provider, OR use `placeShiprocketHyperlocal` (if supported).
-
-### 4. Back-Office / Admin
-#### [MODIFY] [warehouseRoutes.js](file:///d:/LF-Backend/api/routes/warehouseRoutes.js)
-- Update validation to accept new lat/long fields.
+- **Assumption:** Inventory is warehouse-scoped.
+- **Atomic decrement**: `UPDATE inventory SET stock = stock - qty WHERE id = ? AND stock >= qty`
+- **Routing**: Directly assign the Cart's locked `warehouseId` to the Order. No complex routing logic needed.
 
 ## Verification Plan
 
 ### Automated Tests
-- **Unit Test (GeoUtils)**: Verify `calculateDistance` returns correct km for known coordinates.
-- **Integration Test (Serviceability)**:
-    1. Create a "Quick" warehouse at Loc A with Radius 10km.
-    2. Mock User location at Loc B (5km away) -> Should be Eligible.
-    3. Mock User location at Loc C (15km away) -> Should be Ineligible.
+- **Invariant Test**: Try adding Item A (Warehouse 1) then Item B (Warehouse 2). Assert **409 Error**.
+- **Concurrency Test**: Simulate 10 users buying the last item. Assert exactly 1 success, 9 failures.
 
 ### Manual Verification
-1. **Admin Setup**: 
-   - Add a new Warehouse with type `quick_commerce`, Lat/Long, and Radius.
-   - Add stock for "Test Product" specifically in this warehouse.
-2. **User Flow**:
-   - Call `checkServiceAvailability` with coordinates inside the radius.
-   - Verify response confirms Quick Delivery.
-   - Place an order.
-   - Verify in DB that `order_items` are assigned to the Quick Warehouse.
+1.  **Context**: Log in, set location to "Zone A".
+2.  **Browsing**: verify I *only* see products from Store A.
+3.  **Locking**: Try to "hack" the API to add an item from Store B. Verify backend rejection.
+4.  **Checkout**: Complete order. Verify DB shows `warehouseId = Store A`.

@@ -44,6 +44,29 @@ const warehouse = sequelize.define("warehouse", {
     type: DataTypes.STRING,
     allowNull: true,
   },
+
+  // Quick Commerce Fields
+  type: {
+    type: DataTypes.ENUM("standard", "quick_commerce"),
+    defaultValue: "standard",
+  },
+  isQuickEnabled: {
+    type: DataTypes.BOOLEAN,
+    defaultValue: false,
+  },
+  latitude: {
+    type: DataTypes.FLOAT,
+    allowNull: true,
+  },
+  longitude: {
+    type: DataTypes.FLOAT,
+    allowNull: true,
+  },
+  deliveryRadius: {
+    type: DataTypes.INTEGER, // in kilometers
+    allowNull: true,
+    defaultValue: 5,
+  },
   isActive: {
     type: DataTypes.BOOLEAN,
     defaultValue: true,

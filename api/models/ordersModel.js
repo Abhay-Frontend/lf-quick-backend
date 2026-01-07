@@ -11,6 +11,18 @@ const orders = sequelize.define("orders", {
 
   payoutId: { type: DataTypes.STRING, allowNull: true },
 
+  // Quick Commerce
+  fulfillmentMode: {
+    type: DataTypes.ENUM("standard", "quick"),
+    defaultValue: "standard",
+  },
+  warehouseId: {
+    type: DataTypes.INTEGER,
+    allowNull: true, // Null for standard orders (central WH) or if handled differently
+  },
+
+
+
   // Financials
   totalMRP: { type: DataTypes.DECIMAL(10, 2), allowNull: false },
   couponDiscount: { type: DataTypes.DECIMAL(10, 2), defaultValue: 0 },

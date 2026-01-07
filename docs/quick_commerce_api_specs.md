@@ -1,105 +1,55 @@
-# Quick Commerce API Specifications
+# Quick Commerce API Specifications (Store Locking)
 
-This document defines the new and modified API endpoints required to support Quick Commerce (Hyperlocal Delivery).
+## 1. Context & Serviceability
+Used to determine if the user can use Quick Commerce and *which* store they are locked to.
 
-## 1. User App - Serviceability & Product Discovery
-
-### [NEW] Check Hyperlocal Serviceability
-Used when the user grants location access or enters a delivery location.
-*   **Endpoint:** `POST /service-availability/hyperlocal`
-*   **Auth:** Optional (Guest/User)
-*   **Body:**
-    ```json
-    {
-      "latitude": 12.9716,
-      "longitude": 77.5946,
-      "cartItems": [ { "productId": 101, "variantId": 5, "quantity": 1 } ] // Optional: check stock
-    }
-    ```
+### [NEW] Check Serviceability
+*   **Endpoint:** `POST /service-availability/quick`
+*   **Body:** `{ "latitude": 12.97, "longitude": 77.59 }`
 *   **Response (200 OK):**
     ```json
     {
-      "isQuickCommerceAvailable": true,
-      "warehouseId": 4, // The nearest serving store
-      "estimatedDeliveryTime": "15-30 mins"
+      "eligible": true,
+      "quickWarehouseId": 4,  // The User is now conceptually locked to this ID
+      "deliveryTime": "15 mins"
     }
     ```
+
+## 2. Product Discovery (The "Walled Garden")
+Users only see inventory from their locked warehouse.
 
 ### [MODIFY] Get Products
-Fetch products, filtering out those not available in the local quick-store if the user is in "Quick Mode".
 *   **Endpoint:** `GET /products`
-*   **Query Params:**
-    *   `mode`: `quick` (optional)
-    *   `lat`, `long`: (required if mode=quick)
-*   **Logic:** If `mode=quick`, filter inventory availability against the *nearest* warehouse.
+*   **Query:** `?warehouseId=4` (Required if mode=quick)
+*   **Logic:**
+    *   If `warehouseId` provided: Join with `Inventories` using this ID. Return `0` stock if not found in this specific warehouse.
+    *   If `warehouseId` missing: Return Standard Global Stock.
 
----
-
-## 2. Cart & Checkout
+## 3. Cart & Locking
+Enforces the single-store invariant.
 
 ### [MODIFY] Add To Cart
-Ensure cart consistency (User cannot mix "Quick" and "Standard" items in this Phase).
-*   **Endpoint:** `POST /cart/add-to-cart`
+*   **Endpoint:** `POST /cart/add`
 *   **Body:**
     ```json
     {
-      "userId": 123,
-      "productId": 456,
-      "variantId": 789,
-      "fulfillmentMode": "quick" // optional, default standard
+      "productId": 101,
+      "variantId": 5,
+      "warehouseId": 4, // MUST match the first item's warehouseId
+      "qty": 1
     }
     ```
 *   **Logic:**
-    *   Check existing cart items. If `fulfillmentMode` differs -> Return 409 Conflict ("Clear cart to switch modes").
+    *   If Cart is Empty: Save `cart.warehouseId = 4`.
+    *   If Cart has Item (Warehouse 4) and Request is (Warehouse 5): **Return 409 Conflict**. "Cannot mix items from different stores."
 
-### [MODIFY] Initiate Payment (Place Order Step 1)
-Pass the mode to lock the warehouse allocation.
-*   **Endpoint:** `POST /orders/initiate-payment`
-*   **Body:**
-    ```json
-    {
-       "userId": 123,
-       "items": [...],
-       "addressId": 55,
-       "fulfillmentMode": "quick", 
-       "userLocation": { "lat": 12.97, "long": 77.59 } // Verify distance one last time
-    }
-    ```
+## 4. Checkout
+Simple, deterministic execution.
 
----
-
-## 3. Order Management
-
-### [MODIFY] Place Order (Step 2 - Confirmation)
+### [MODIFY] Place Order
 *   **Endpoint:** `POST /orders/place`
 *   **Logic:**
-    *   If `fulfillmentMode` is `quick`, assign `warehouseId` in `order_items` table based on the hyperlocal store, NOT the central warehouse.
-    *   Route to Hyperlocal Logistics Provider (e.g., Dunzo/Shadowfax) instead of Shiprocket Standard.
-
----
-
-## 4. Admin / Operations
-
-### [MODIFY] Add Warehouse
-*   **Endpoint:** `POST /warehouse/add`
-*   **Body:**
-    ```json
-    {
-      "name": "Koramangala Dark Store",
-      "type": "quick_commerce", // NEW
-      "latitude": 12.935,      // NEW
-      "longitude": 77.614,     // NEW
-      "deliveryRadius": 5,     // NEW (km)
-      "address": "..."
-    }
-    ```
-
-### [MODIFY] Update Warehouse
-*   **Endpoint:** `PUT /warehouse/:id`
-*   **Body:** Supports `latitude`, `longitude`, `deliveryRadius`, `isActive`.
-
-### [NEW] Get Nearby Warehouses
-Helper for admin to visualize coverage.
-*   **Endpoint:** `GET /warehouse/nearby`
-*   **Query:** `lat`, `long`
-*   **Response:** List of warehouses sorted by distance.
+    *   Read `cart.warehouseId`.
+    *   Validate Stock Atomic: `UPDATE inventory SET stock = stock - qty ...`
+    *   Create Order with `warehouseId = cart.warehouseId`.
+    *   **Failure:** If Atomic Update fails -> 422 Unprocessable Entity ("Stock changed, please refresh").
