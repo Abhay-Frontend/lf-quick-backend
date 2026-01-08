@@ -38,6 +38,7 @@ const addWarehouseUser = async (payload) => {
         longitude: payload?.longitude,
         startTime: payload?.startTime,
         endTime: payload?.endTime,
+        deliveryRadius: payload?.deliveryRadius || 50,
       };
       const result = await warehouse.create(data);
       if (result) {
@@ -112,6 +113,7 @@ const updateWarehouseUser = async (params, payload) => {
         longitude: payload?.longitude,
         startTime: payload?.startTime,
         endTime: payload?.endTime,
+        deliveryRadius: payload?.deliveryRadius,
       };
       const result = await isWarehouseExist.update(data);
       if (result) {

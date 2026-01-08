@@ -6,7 +6,7 @@ const bodyParser = require("body-parser");
 const cors = require("cors");
 const routes = require("./api/routes/index");
 const cron = require("node-cron");
-const { testConnection } = require("./api/db/dbConfig");
+const { sequelize, testConnection } = require("./api/db/dbConfig");
 const { syncShopifyProducts } = require("./api/shopify/shopifyDBSync");
 const { allowedOrigins } = require("./api/utils/dataUtils");
 const order_items = require("./api/models/orderItemsModel");
@@ -14,7 +14,28 @@ const { Op } = require("sequelize");
 const {
   updateTrackingForOrderItem,
 } = require("./api/services/orderMngServices");
-testConnection();
+
+// Import all models to ensure they are registered with Sequelize
+const path = require("path");
+const fs = require("fs");
+const modelsDir = path.join(__dirname, "api/models");
+fs.readdirSync(modelsDir).forEach((file) => {
+  if (file.endsWith(".js")) {
+    require(path.join(modelsDir, file));
+  }
+});
+
+// Sync Database and then Start
+(async () => {
+  try {
+    await testConnection();
+    // In development, using alter: true updates tables to match models
+    await sequelize.sync({ alter: true });
+    console.log("✅ Database synced successfully!");
+  } catch (error) {
+    console.error("❌ Error starting app:", error);
+  }
+})();
 
 app.use(bodyParser.json());
 app.use(bodyParser.urlencoded({ extended: true }));

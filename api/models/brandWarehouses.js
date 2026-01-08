@@ -12,7 +12,7 @@ const brandWarehouses = sequelize.define("brand_warehouses", {
   warehouseId: {
     type: DataTypes.INTEGER,
     references: {
-      model: "warehouse",
+      model: "warehouses",
       key: "id",
     },
   },

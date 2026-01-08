@@ -62,10 +62,7 @@ const warehouse = sequelize.define("warehouse", {
     type: DataTypes.FLOAT,
     allowNull: true,
   },
-  longitude: {
-    type: DataTypes.FLOAT,
-    allowNull: true,
-  },
+
   // Operational Hours for Quick Commerce
   startTime: {
     type: DataTypes.TIME, // Format: 'HH:MM:SS'
@@ -74,6 +71,11 @@ const warehouse = sequelize.define("warehouse", {
   endTime: {
     type: DataTypes.TIME, // Format: 'HH:MM:SS'
     allowNull: true,
+  },
+  deliveryRadius: {
+    type: DataTypes.INTEGER, // in kilometers
+    allowNull: true,
+    defaultValue: 50,
   },
   isActive: {
     type: DataTypes.BOOLEAN,
