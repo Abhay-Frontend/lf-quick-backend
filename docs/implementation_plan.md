@@ -1,54 +1,85 @@
-# Implementation Plan: Quick Commerce (Store Locking Strategy)
+# Implementation Plan: Quick Commerce Integration
 
-## Goal
-Enable Enterprise-grade Quick Commerce by strictly bounding a user session to a single warehouse context. This eliminates "Impossible Routes" and guarantees 100% fulfillability at checkout.
+## 1. Executive Summary
+**Objective:** Enable a robust, enterprise-grade Quick Commerce capability for Apparel/Fashion.
+**Key Architectural Requirement:** Support "Multi-Brand, Multi-Warehouse" carts. A user in "Delhi" must be able to concurrently purchase items from a "Nike Delhi Hub" and a "Levis Delhi Hub" in a single transaction.
+**Fulfilment Strategy:** "Split Shipments". One user-facing Order is internally split into multiple logical Shipments (Fulfillment Groups), each routed to its respective source warehouse.
 
-## Review Required
-> [!IMPORTANT]  
-> **Invariant**: Once a cart is bound to a `warehouseId`, all subsequent operations (listing, cart, checkout) **MUST** validate against this same ID. No "Hybrid Carts" allowed.
+## 2. Technical Scope & Architecture
 
-> [!WARNING]  
-> **Checkout Failure**: If stock runs out during the session, the checkout will fail gracefully. We explicitly do **not** attempt separate shipments or dynamic rerouting in this MVP to preserve data integrity.
+### 2.1 Core Strategy: "Brand-City Resolution"
+Unlike Grocery (which locks a user to a *single* store), Apparel requires **Brand-Specific** resolution.
+*   **Trigger:** User enters text City (e.g., "Delhi") or Pincode.
+*   **Resolution:** The backend identifies all capable Brand Warehouses in that City.
+*   **Constraint:** Serviceability is a binary decision based on `(City == Warehouse.City) && (Brand ∈ Warehouse.Brands)`.
+*   **Geo-Spatial:** `geoUtils.js` is used *strictly* for SLA estimation (ETA) and is **not** a blocking filter.
 
-## Proposed Changes
+### 2.2 Database Schema (Phase 1 - Completed)
+*   **Warehouse:**
+    *   `type`: 'standard' | 'quick_commerce'
+    *   `city`: String (Indexed for lookup)
+    *   `deliveryRadius`: Int (Optional, for analytics)
+    *   `isQuickEnabled`: Boolean
+*   **Orders:**
+    *   `fulfillmentMode`: 'standard' | 'quick' | 'hybrid'
+    *   `warehouseId`: Added as FK (Nullable on parent, critical for child groups)
 
-### 1. Database Schema (Phase 1)
-#### [MODIFY] [warehouseModel.js](file:///d:/LF-Backend/api/models/warehouseModel.js)
-- `type`: ENUM('standard', 'quick_commerce')
-- `isQuickEnabled`: BOOLEAN
-- `latitude`, `longitude`, `deliveryRadius`
+---
 
-#### [MODIFY] [ordersModel.js](file:///d:/LF-Backend/api/models/ordersModel.js)
-- `fulfillmentMode`: ENUM('standard', 'quick')
-- `warehouseId`: INTEGER (The single source of truth for execution)
+## 3. Detailed Component Design
 
-### 2. Core Logic & Safety (Phase 2 & 3)
+### 3.1 Phase 2. Serviceability Engine (Brand Discovery)
 #### [NEW] [serviceIntegrationController.js](file:///d:/LF-Backend/api/controllers/serviceIntegrationController.js)
-- **Endpoint**: `POST /service-availability/quick`
-- **Output**: Returns the *Single Best* `warehouseId`.
-- **Selection Strategy:** Proximity first, Stock hard constraint.
-- **Security Check**: Backend treats this ID as a hint but validates it against the User's Lat/Long on *every* request.
+- **Endpoint**: `GET /service-availability/brands?city=Delhi`
+- **Input**: `city` (Query Param).
+- **Process**:
+    1.  **Validation**: Normalize City (Trim, Lowercase).
+    2.  **Query**: Find Active `quick_commerce` warehouses in this city.
+    3.  **Aggregation**: Join with `Brands` table and Extract **Unique** Brand IDs.
+        - *Logic:* If "Nike" is served by 3 warehouses in Delhi, it appears ONCE in the list.
+    4.  **Output**: List of `{ brandId, brandName, isQuickEnabled: true }`.
+    *   **Note:** `warehouseId` is purposefully NOT returned to prevent abstraction leaks. Warehouse binding happens at Cart/Checkout, not Discovery.
 
-#### [MODIFY] [cartController.js](file:///d:/LF-Backend/api/controllers/cartController.js)
-- **Session Locking**: 
-    - On `addToCart`: Check if Cart is empty.
-    - If Empty: Set `cart.warehouseId = request.warehouseId`.
-    - If Not Empty: Verify `cart.warehouseId === request.warehouseId`. If mismatch -> **409 Conflict**.
+### 3.2 Phase 3: Product Catalog (The "Mall Experience")
+**Goal:** Show relevant inventory only.
 
-### 3. Order Processing (Phase 4)
-#### [MODIFY] [orderMngServices.js](file:///d:/LF-Backend/api/services/orderMngServices.js)
-- **Assumption:** Inventory is warehouse-scoped.
-- **Atomic decrement**: `UPDATE inventory SET stock = stock - qty WHERE id = ? AND stock >= qty`
-- **Routing**: Directly assign the Cart's locked `warehouseId` to the Order. No complex routing logic needed.
+#### API: `GET /products`
+*   **Modification:**
+    *   Accept `allowedWarehouseIds` (Array) header/param.
+    *   **Filter:** `JOIN inventories WHERE warehouseId IN (allowedWarehouseIds) AND stock > 0`.
+*   **UX Implication:** A user will only see "Quick" tags on items available in their city's specific brand hubs.
 
-## Verification Plan
+### 3.3 Phase 4: Order Orchestration (Split Shipments)
+**Goal:** Atomic transaction for multi-source fulfillment.
 
-### Automated Tests
-- **Invariant Test**: Try adding Item A (Warehouse 1) then Item B (Warehouse 2). Assert **409 Error**.
-- **Concurrency Test**: Simulate 10 users buying the last item. Assert exactly 1 success, 9 failures.
+#### Logic: `placeOrderUser`
+1.  **Validation:** Re-run Serviceability Check (Context Selection) to ensure stock hasn't moved.
+2.  **Grouping:** Partition Cart Items by `warehouseId`.
+    *   *Group A:* Nike Items -> WH #101
+    *   *Group B:* Levis Items -> WH #102
+3.  **Transaction Start:**
+    *   Create **Parent Order** (Total Amount).
+    *   **Iterate Groups:**
+        *   Create **Order Items** with `warehouseId = Group.Key`.
+        *   **Atomic Decrement:** `UPDATE inventory SET count = count - qty WHERE warehouseId = ?`
+        *   **Logistics:** Trigger Shiprocket/Rider request for this specific subgroup.
+4.  **Transaction Commit:** If any group fails availability check, **Rollback Entire Order**.
 
-### Manual Verification
-1.  **Context**: Log in, set location to "Zone A".
-2.  **Browsing**: verify I *only* see products from Store A.
-3.  **Locking**: Try to "hack" the API to add an item from Store B. Verify backend rejection.
-4.  **Checkout**: Complete order. Verify DB shows `warehouseId = Store A`.
+---
+
+## 4. Verification & QA Strategy
+
+### 4.1 Automated Tests
+*   **Unit:** `geoUtils` (verify math accuracy, null safety).
+*   **Integration:**
+    *   *Scenario 1:* User in "Delhi". Active Nike Delhi Hub. Active Levis Mumbai Hub.
+    *   *Expect:* Nike items serviceable. Levis items **not** serviceable.
+
+### 4.2 Manual Validation
+1.  **Setup:** Define "Nike Delhi" and "Levis Delhi" warehouses.
+2.  **Execution:** Add one item from each brand.
+3.  **Checkout:** Verify Database `order_items` table shows distinct `warehouseId` values for the two items, sharing the same `orderId`.
+
+## 5. Security & Risk
+*   **Inventory Contention:** High risk of race conditions during "Split".
+*   **Mitigation:** `REPEATABLE READ` isolation level or Optimistic Locking on inventory rows during checkout.

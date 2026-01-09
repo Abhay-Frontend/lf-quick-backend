@@ -62,4 +62,5 @@ module.exports = {
   allowedOrigins,
   scopes,
   returnReason,
+  normalizeCity: (city) => (city ? city.trim().toLowerCase() : ""),
 };

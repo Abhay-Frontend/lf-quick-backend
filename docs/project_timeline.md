@@ -1,47 +1,41 @@
-# Project Timeline: "Store Locking" Strategy
-**Goal:** Risk-free Quick Commerce MVP. Guarantees 1 fulfillment center per order.
+# Project Timeline: "Brand-City Resolution" Strategy
+**Goal:** Enterprise-grade Apparel Quick Commerce. Supports "Nike from Hub A" and "Levis from Hub B" in a single cart.
 
-## Phase 1: Data & Admin
+## Phase 1: Data & Admin (Completed)
 *   **Database:**
-    *   `Warehouse`: Add `isQuickEnabled` (Bool), `city` (String), `latitude/longitude` (Float), `deliveryRadius` (Int).
-    *   `Orders`: Add `fulfillmentMode`, `warehouseId` (FK).
+    *   `Warehouse`: Add `isQuickEnabled`, `city`, `type`. (Removed `deliveryRadius` - City is the boundary).
+    *   `Orders`: Add `fulfillmentMode`, `warehouseId`.
 *   **Admin:**
-    *   Setup 2 stores in same city with *different* inventory for testing.
+    *   Setup Brand-Specific warehouses (e.g., Nike Hub, Levis Hub) in the same city.
 
-## Phase 2: Context Selection
-*   **Serviceability (`POST /service-availability/quick`):**
-    *   Input: User Location.
-    *   Logic: Find *single best* warehouse (Nearest + Within city). 
-    *   **Selection Strategy:** The "best" warehouse is selected based on proximity first, with stock availability as a hard constraint. Load-based optimization is deferred.
-    *   Output: `quickWarehouseId`.
-    *   **Security:** The backend treats `warehouseId` as a hint only and validates it on every request against warehouse status and cart context.
-*   **Context:** Frontend stores this `quickWarehouseId` in session/local storage.
+## Phase 2: City-Wide Brand Discovery (Serviceability)
+*   **Serviceability (`POST /service-availability/discovery`):**
+    *   Input: `User City` (e.g., "Delhi").
+    *   **Goal:** Answer "Which brands have Quick Commerce operations in this city?" (Catalog-First approach).
+    *   Logic: Find all active `quick_commerce` warehouses in the city -> Extract unique Brands.
+    *   Output: `ServiceableBrands` List (e.g., `[{ brand: "Nike", warehouseId: 101 }, { brand: "Levis", warehouseId: 102 }]`).
+*   **Context:** Frontend receives this list to toggle "Quick" badges on the catalog for any item belonging to these brands.
 
-## Phase 3: The "Walled Garden"
+## Phase 3: The "Mall Experience"
 *   **Product Listing (`GET /products`):**
-    *   Input: `warehouseId` (from Session).
-    *   Logic: ONLY return items/stock from this specific warehouse.
-*   **Cart Consistency:**
-    *   **Rule:** A cart is bound to a `warehouseId`.
-    *   **Invariant:** Once a cart is bound to a warehouse, all subsequent operations (listing, cart, checkout) must validate against the same `warehouseId`.
-    *   **Location Change:** If the user’s location changes mid-session, the cart context is invalidated and serviceability must be re-evaluated.
-    *   **Location Drift:** If user location no longer matches the locked warehouse’s serviceable area, checkout fails and serviceability must be re-evaluated.
-    *   first-add: Set Cart's `warehouseId`.
-    *   next-add: If product not in Cart's warehouse -> Error ("Item unavailable at your store").
+    *   Input: `allowedWarehouseIds` (from Phase 2 Discovery).
+    *   Logic: Show "Quick" badge on items that belong to the serviceable brands/warehouses.
+*   **Cart Experience:**
+    *   **Rule:** A cart can contain items from multiple brands/warehouses.
+    *   **Validation:** On "Add to Cart", verify the specific item's brand matches one of the serviceable warehouses for the user's city.
 
-## Phase 4: The "Happy Path" Checkout
-*   **Checkout:**
-    *   No complex routing logic needed.
-    *   We already know the `warehouseId` from the Cart.
-    *   Directly assign `order_items` -> `warehouseId`.
-    *   Logistics: Trigger rider for that specific location.
-    *   **Assumption:** Inventory rows are warehouse-scoped. All stock mutations operate strictly within a single warehouse context.
-    *   **Inventory Rule:** Stock is decremented atomically at order placement time. No inventory mutation occurs during browsing or cart operations.
-    *   **Failure Handling:** If the selected warehouse becomes unavailable or out of stock at checkout, the order fails gracefully and the user is prompted to reselect serviceability.
+## Phase 4: Checkout & Split Shipments
+*   **Checkout Logic:**
+    *   **Grouping:** The backend groups cart items by their target `warehouseId`.
+    *   **Split Fulfillment:**
+        *   Group 1 (Nike): Created as Shipment A -> Assigned to Nike Hub.
+        *   Group 2 (Levis): Created as Shipment B -> Assigned to Levis Hub.
+    *   **Inventory Rule:** Stock is decremented from the specific warehouse for that group.
+    *   **Failure Handling:** If *one* group fails (e.g., Nike OOS), the user is notified to review that specific part of the cart.
 
 ## Phase 5: QA
-*   **Test:** Standard Delivery (ensure no regressions).
-*   **Test:** Quick Delivery (ensure "Out of Stock" if item exists in City but not in *My Store*).
+*   **Test:** Multi-Brand Order (Nike + Levis).
+*   **Test:** Split Routing (Verify 2 separate logistics requests are generated).
 
 ## Future Extensibility
-This strategy can later evolve to multi-warehouse routing or dynamic reassignment without changing order or cart contracts. This shows long-term thinking without committing to it.
+This model naturally supports "Marketplace" logic where vendors ship from different locations. It is the most robust architecture for fashion/apparel.
