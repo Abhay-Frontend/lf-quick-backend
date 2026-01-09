@@ -5,6 +5,7 @@ const {
   getServicesIntegration,
 } = require("../controllers/serviceIntegrationController");
 
+// Standard Service Integration
 router.get("/services-integration", isAuthorized, getServicesIntegration);
 
 module.exports = router;
