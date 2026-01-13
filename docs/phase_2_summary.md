@@ -9,7 +9,7 @@ We shifted from a **"Cart Validation"** model to a **"Catalog-First Discovery"**
 ## 2. Implementation Deliverables (The "What")
 
 ### A. New API Endpoint
-*   **Route:** `GET /api/services-integration/brands?city=Delhi`
+*   **Route:** `GET /api/discovery/brands?city=Delhi` (Namespaced for separation)
 *   **Purpose:** Discovery of serviceable brands in a city.
 *   **Output:** `[{ brandId: 1, name: "Nike", isQuickAvailable: true }, ...]`
 *   **Safety:** Does **NOT** return `warehouseId` (confidential backend metadata).

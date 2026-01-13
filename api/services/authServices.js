@@ -312,9 +312,15 @@ const signInUser = async (payload) => {
       include: [roles],
     });
     if (isEmailExist) {
-      const decryptUserPassword = decryptText(password);
+      let decryptUserPassword = decryptText(password);
+      // Fallback: If decryption returns empty (invalid ciphertext), assume input is plaintext
+      if (!decryptUserPassword) {
+        decryptUserPassword = password;
+      }
+
       const decryptDBPassword = decryptText(isEmailExist?.password);
-      if (decryptUserPassword.length && decryptDBPassword.length) {
+
+      if (decryptUserPassword && decryptDBPassword) {
         if (decryptUserPassword === decryptDBPassword) {
           const updateUser = await isEmailExist.update({
             isLoggedIn: true,

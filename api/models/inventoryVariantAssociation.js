@@ -4,11 +4,17 @@ const productVariants = require("./productVariantModel");
 const warehouse = require("./warehouseModel");
 
 const associateInventoryVariant = () => {
+  // Inventory <-> Variant
   inventories.belongsTo(productVariants, { foreignKey: "variantId" });
-  inventories.belongsTo(warehouse, { foreignKey: "warehouseId" });
+  productVariants.hasMany(inventories, { foreignKey: "variantId" });
 
+  // Inventory <-> Warehouse
+  inventories.belongsTo(warehouse, { foreignKey: "warehouseId" });
+  warehouse.hasMany(inventories, { foreignKey: "warehouseId" });
+
+  // Variant <-> Product
   productVariants.belongsTo(products, { foreignKey: "productId" });
-  productVariants.hasOne(inventories, { foreignKey: "variantId" });
+  products.hasMany(productVariants, { foreignKey: "productId" });
 };
 
 module.exports = associateInventoryVariant;

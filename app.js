@@ -29,9 +29,14 @@ fs.readdirSync(modelsDir).forEach((file) => {
 (async () => {
   try {
     await testConnection();
-    // In development, using alter: true updates tables to match models
-    await sequelize.sync({ alter: true });
-    console.log("✅ Database synced successfully!");
+    // Only sync if explicitly requested (prevents unnecessary schema checks)
+    if (process.env.DB_SYNC === "true") {
+      console.log("🔄 Syncing Database (alter: true)...");
+      await sequelize.sync({ alter: true });
+      console.log("✅ Database synced successfully!");
+    } else {
+      console.log("ℹ️ Skipping Database Sync (Set DB_SYNC=true to enable)");
+    }
   } catch (error) {
     console.error("❌ Error starting app:", error);
   }
