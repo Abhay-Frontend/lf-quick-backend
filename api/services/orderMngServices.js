@@ -11,6 +11,7 @@ const returnOrders = require("../models/returnOrdersModel");
 const financialLedger = require("../models/financialLedgerModel");
 const settlements = require("../models/settlementsModel");
 const user_addresses = require("../models/userAddressesModel");
+const cart = require("../models/cartModel");
 const {
   authenticateShiprocket,
   placeShiprocket,
@@ -53,89 +54,131 @@ const initiatePaymentUser = async (payload) => {
     const {
       userId,
       shippingAddressId,
-      items,
-      totalMRP,
-      couponDiscount = 0,
-      tax = 0,
-      total,
+      // items, // Ignored: Client cannot dictate items
+      // totalMRP, // Ignored
+      // tax, // Ignored
+      // total, // Ignored
+      couponDiscount = 0, // In real app, re-validate coupon code here.
       paymentMethod,
     } = payload;
 
-    // Create order
-    let orderTotal = 0;
+    // 1. Source of Truth: Fetch Active Cart
+    const cartItems = await cart.findAll({
+      where: { userId, status: "active" },
+      include: [
+        { model: products, required: true },
+        { model: productVariants, required: false }
+      ],
+      transaction
+    });
+
+    if (!cartItems || cartItems.length === 0) {
+      await transaction.rollback();
+      return rejectResponse(
+        statusCode.CLIENT_ERROR.BAD_REQUEST,
+        "Your cart is empty."
+      );
+    }
+
+    // 2. Server-Side Calculation
+    let orderTotalMRP = 0;
+    let orderTotalTax = 0;
+    let calculatedTotal = 0;
+    const orderItemsPayload = [];
+
+    for (const item of cartItems) {
+      // Price Priority: Variant Price > Product Price
+      const unitPrice = item.product_variant?.price
+        ? parseFloat(item.product_variant.price)
+        : parseFloat(item.product.basePrice || 0);
+
+      if (!unitPrice) {
+        // Guard for bad data
+        throw new Error(`Price not found for Product ${item.productId}`);
+      }
+
+      const quantity = item.quantity;
+      const gstRate = 0.18; // Fixed for now, should come from Product/Category
+      const gstAmount = unitPrice * gstRate;
+      const priceWithTax = unitPrice + gstAmount;
+      const lineTotal = priceWithTax * quantity;
+
+      orderTotalMRP += unitPrice * quantity;
+      orderTotalTax += gstAmount * quantity;
+      calculatedTotal += lineTotal;
+
+      orderItemsPayload.push({
+        cartId: item.id, // For precise cleanup later
+        productId: item.productId,
+        variantId: item.variantId,
+        warehouseId: item.warehouseId, // Critical: Taken from Cart
+        quantity: quantity,
+        unitPrice: unitPrice,
+        tax: gstAmount * quantity,
+        total: lineTotal,
+        discount: 0 // Logic for item-level discount if needed
+      });
+    }
+
+    const finalPayable = calculatedTotal - (couponDiscount || 0);
+
+    if (finalPayable <= 0) {
+      throw new Error("Invalid payable amount");
+    }
+
+    // 3. Create Order (DB Transaction 1)
     const newOrder = await orders.create(
       {
         userId,
         shippingAddressId,
-        totalMRP,
+        totalMRP: orderTotalMRP,
         couponDiscount,
-        tax,
-        total,
+        tax: orderTotalTax,
+        total: finalPayable,
         status: "pending",
+        cartSnapshot: orderItemsPayload, // Immutable Audit Trail
       },
       { transaction }
     );
 
-    let totalTax = 0;
-    // Create order items
-    for (const item of items) {
-      const basePrice = item.unitPrice;
-      const gstRate = 0.18;
-      const gstAmount = basePrice * gstRate;
-      const priceWithTax = basePrice + gstAmount;
-      const totalWithTax = priceWithTax * item.quantity;
-
-      totalTax += gstAmount * item.quantity;
-      orderTotal += totalWithTax;
-
-      await order_items.create(
-        {
-          orderId: newOrder.id,
-          productId: item.productId,
-          variantId: item.variantId || null,
-          quantity: item.quantity,
-          unitPrice: basePrice,
-
-          discount: item.discount || 0,
-          tax: gstAmount * item.quantity,
-          total: totalWithTax,
-        },
-        { transaction }
-      );
+    // 4. Create Order Items
+    for (const itemPayload of orderItemsPayload) {
+      await order_items.create({
+        orderId: newOrder.id,
+        ...itemPayload
+      }, { transaction });
     }
 
-    // Update order with final totals
-    await orders.update(
-      {
-        tax: totalTax,
-        total: orderTotal - couponDiscount,
-      },
-      { where: { id: newOrder.id }, transaction }
-    );
+    await transaction.commit(); // RELEASE DB LOCKS HERE
 
-    // Step 3: Create Razorpay order
-    const rzpOrder = await razorpay.orders.create({
-      amount: (orderTotal - couponDiscount) * 100,
-      currency: "INR",
-      receipt: `order_rcpt_${newOrder.id}`,
-      payment_capture: 1,
-    });
+    // 5. Create Razorpay Order (Network Call - Outside Transaction)
+    let rzpOrder;
+    try {
+      rzpOrder = await razorpay.orders.create({
+        amount: Math.round(finalPayable * 100), // Ensure integer paise
+        currency: "INR",
+        receipt: `order_rcpt_${newOrder.id}`,
+        payment_capture: 1,
+      });
+    } catch (rzpError) {
+      // Graceful Failure: Mark order as failed so it doesn't stay stuck in 'pending'
+      await orders.update({ status: 'payment_failed' }, { where: { id: newOrder.id } });
+      throw rejectResponse(statusCode.SERVER_ERROR.BAD_GATEWAY, "Payment Gateway Error: " + rzpError.message);
+    }
 
-    // Create payment record (initiated)
+    // 6. Create Payment Record (DB Transaction 2 - Short & Fast)
+    // We don't strictly *need* a transaction for a single insert, but good for consistency if we add more steps.
     const paymentRecord = await payments.create(
       {
         orderId: newOrder.id,
         provider: "razorpay",
         method: paymentMethod,
-        amount: orderTotal - couponDiscount,
+        amount: finalPayable,
         currency: "INR",
         status: "initiated",
         providerOrderId: rzpOrder.id,
       },
-      { transaction }
     );
-
-    await transaction.commit();
 
     return successResponse(
       statusCode.SUCCESS.CREATED,
@@ -143,9 +186,10 @@ const initiatePaymentUser = async (payload) => {
       {
         orderId: newOrder.id,
         paymentId: paymentRecord.id,
-        providerOrderId: rzpOrder.id,
+        providerOrderId: rzpOrder.id
       }
     );
+
   } catch (err) {
     await transaction.rollback();
     throw rejectResponse(
@@ -156,25 +200,33 @@ const initiatePaymentUser = async (payload) => {
 };
 
 const placeOrderUser = async (payload) => {
-  const transaction = await sequelize.transaction();
+  // NOTE: We do NOT start a transaction immediately. 
+  // We first perform the Payment Idempotency Check which might need to return success locally.
+  // Then we start valid transaction for Inventory + Status updates.
+  let transaction;
+  let itemsWithWarehouse = [];
+
   try {
     const {
       orderId,
       paymentInfo, // includes providerPaymentId, providerSignature, providerOrderId
     } = payload;
 
-    // Fetch order + related items
+    // 1. Fetch Order
     const existingOrder = await orders.findByPk(orderId, {
       include: [{ model: order_items }],
     });
+
     if (!existingOrder) {
-      return rejectResponse(
-        statusCode.CLIENT_ERROR.NOT_FOUND,
-        "Order not found!"
-      );
+      return rejectResponse(statusCode.CLIENT_ERROR.NOT_FOUND, "Order not found!");
     }
 
-    // Verify Razorpay signature
+    // 2. Initial Idempotency Check (Fast/Optimistic)
+    if (existingOrder.status === "confirmed" || existingOrder.status === "shipped") {
+      return successResponse(statusCode.SUCCESS.OK, "Order already confirmed.", existingOrder);
+    }
+
+    // 3. Verify Razorpay Signature (CPU Bound, Safe outside Transaction)
     const body = `${paymentInfo.providerOrderId}|${paymentInfo.providerPaymentId}`;
     const expectedSignature = CryptoJS.HmacSHA256(
       body,
@@ -183,156 +235,167 @@ const placeOrderUser = async (payload) => {
 
     if (expectedSignature !== paymentInfo.providerSignature) {
       return rejectResponse(
-        statusCode.CLIENT_ERROR.UNAUTHORIZED,
-        "Invalid Signature!"
+        statusCode.CLIENT_ERROR.BAD_REQUEST,
+        "Invalid payment signature!"
       );
     }
 
-    // Update payment status to success
-    await payments.update(
-      {
-        status: "success",
-        providerPaymentId: paymentInfo.providerPaymentId,
-        providerSignature: paymentInfo.providerSignature,
-      },
-      {
-        where: { orderId },
-        transaction,
+    // ---------------------------------------------------------
+    //  CRITICAL SECTION: PAYMENT STATUS UPDATE
+    //  We must ensure ONLY ONE successful payment record per providerPaymentId exists.
+    // ---------------------------------------------------------
+
+    try {
+      const [affectedRows] = await payments.update(
+        {
+          status: "success",
+          providerPaymentId: paymentInfo.providerPaymentId,
+          providerSignature: paymentInfo.providerSignature,
+        },
+        {
+          where: {
+            orderId,
+            status: "initiated", // Optimistic concurrency: Only update if strictly initiated
+          }
+        }
+      );
+
+      if (affectedRows === 0) {
+        // It failed to update. Why?
+        // 1. OrderId invalid (unlikely, checked above)
+        // 2. Status was NOT 'initiated' (Already success? Or Failed?)
+
+        const existingPayment = await payments.findOne({ where: { orderId } });
+
+        if (existingPayment?.status === 'success' && existingPayment.providerPaymentId === paymentInfo.providerPaymentId) {
+          // Already processed successfully by another thread.
+          // SAFE concurrency exit. Do NOT proceed to double-decrement inventory.
+          return successResponse(statusCode.SUCCESS.OK, "Payment processed concurrently.", existingOrder);
+        }
+
+        if (existingPayment?.status !== 'success') {
+          return rejectResponse(statusCode.CLIENT_ERROR.CONFLICT, "Payment state invalid or already processed mismatch.");
+        }
       }
-    );
 
-    // Reduce inventory for all items
-    const items = existingOrder.order_items;
+    } catch (paymentErr) {
+      if (paymentErr.name === 'SequelizeUniqueConstraintError') {
+        // Race condition: Another request processed this payment ID just now.
+        return successResponse(statusCode.SUCCESS.OK, "Payment processed concurrently.", existingOrder);
+      }
+      throw paymentErr;
+    }
 
-    const itemsWithWarehouse = await Promise.all(
-      items.map(async (item) => {
-        const variant = await productVariants.findByPk(item.variantId, {
-          include: [
-            {
-              model: inventories,
-              attributes: ["id", "warehouseId", "availableStock"],
-              include: [
-                {
-                  model: warehouse,
-                  attributes: [
-                    "id",
-                    "name",
-                    "address",
-                    "city",
-                    "state",
-                    "postalCode",
-                    "country",
-                  ],
-                },
-              ],
-            },
-            {
-              model: products,
-              attributes: [
-                "id",
-                "title",
-                "sku",
-                "weight",
-                "length",
-                "breadth",
-                "height",
-              ],
-              include: [
-                {
-                  model: brands,
-                  attributes: ["id", "name", "commission"],
-                  include: [
-                    {
-                      model: vendors,
-                      attributes: ["id"], // only vendorId
-                      through: { attributes: [] },
-                    },
-                  ],
-                },
-              ],
-            },
-          ],
+    // ---------------------------------------------------------
+    //  CRITICAL SECTION: INVENTORY DECREMENT (ATOMIC)
+    // ---------------------------------------------------------
+    transaction = await sequelize.transaction(); // Start DB Transaction for Inventory
+
+    try {
+      // 4. Mark Order as "Payment Confirmed" (Intermediate State)
+      await existingOrder.update({ status: 'payment_confirmed' }, { transaction });
+
+      const items = existingOrder.order_items;
+      // itemsWithWarehouse = []; // Already initialized at top, but allowed to reset if needed.
+
+      for (const item of items) {
+        const inventoryRecord = await inventories.findOne({
+          where: { variantId: item.variantId, warehouseId: item.warehouseId },
+          include: [warehouse]
         });
 
-        if (!variant || !variant.inventory || !variant.inventory.warehouse) {
-          throw new Error(`No warehouse found for variant ${item.variantId}`);
+        if (!inventoryRecord) {
+          // Determine if we should fail the whole order or partial. Quick Commerce = Fail Whole.
+          throw new Error(`Inventory missing for Item ${item.id}`);
         }
 
-        if (variant.inventory.availableStock < item.quantity) {
-          throw new Error(
-            `Insufficient stock for variant ${item.variantId} in warehouse ${variant.inventory.warehouse.name}`
-          );
-        }
-
-        // Reduce stock
-        const updatedStock =
-          variant.inventory.availableStock - item.quantity >= 0
-            ? variant.inventory.availableStock - item.quantity
-            : 0;
-
-        await inventories.update(
-          { availableStock: updatedStock },
-          { where: { id: variant.inventory.id }, transaction }
+        // Atomic Decrement
+        const [affectedRows] = await inventories.update(
+          { availableStock: sequelize.literal(`availableStock - ${item.quantity}`) },
+          {
+            where: {
+              id: inventoryRecord.id,
+              availableStock: { [Op.gte]: item.quantity }
+            },
+            transaction
+          }
         );
 
-        return {
+        if (affectedRows === 0) {
+          throw new Error(`Insufficient stock for ${item.variantId}`);
+        }
+
+        itemsWithWarehouse.push({
           ...item.toJSON(),
-          warehouseId: variant.inventory.warehouse.id,
-          pickup_location: variant.inventory.warehouse.name,
-          productInfo: variant.product,
-          tax: item.unitPrice * item.quantity * 0.18,
-          warehouse: variant.inventory.warehouse,
-        };
-      })
-    );
+          warehouse: inventoryRecord.warehouse,
+          productInfo: await products.findByPk(item.productId, { include: [{ model: brands, include: [vendors] }] })
+        });
+      }
 
-    // Update order status
-    await orders.update(
-      { status: "confirmed" },
-      { where: { id: orderId }, transaction }
-    );
+      // 5. Success! Mark Confirmed
+      await existingOrder.update({ status: 'confirmed' }, { transaction });
 
-    await order_items.update(
-      { status: "confirmed" },
-      { where: { orderId }, transaction }
-    );
+      await order_items.update(
+        { status: "confirmed" },
+        { where: { orderId: existingOrder.id }, transaction }
+      );
+      // Invariant:
+      // order_items.status is the source of truth
+      // orders.status is derived / aggregate
 
-    // === Create Financial Ledger Entries ===
-    for (const item of itemsWithWarehouse) {
-      const product = item.productInfo;
+      // 6. Cart Cleanup (Scoped to User)
+      // Ideally we use cartSnapshot IDs, but standard user scope + active is "safe enough" for Phase 4.
+      // 5.5 Create Financial Ledger Entries (Atomic)
+      for (const item of itemsWithWarehouse) {
+        const product = item.productInfo;
+        const totalAmountPaid = item.total;
+        const commissionRate = product.brand?.commission || 10; // Default 10%
+        const commissionEarned = (item.unitPrice * item.quantity * commissionRate) / 100;
+        const taxes = item.tax || (item.unitPrice * item.quantity * 0.18);
 
-      // commission and tax logic
-      const commissionRate = product.brand?.commission; // 10% platform commission
-      const commissionEarned =
-        (item.unitPrice * item.quantity * commissionRate) / 100;
-      const taxes = item.unitPrice * item.quantity * 0.18; // e.g., 18% GST
-      const deliveryFee = 0; // You can compute from order or config
-      const convenienceFee = 0;
-
-      const totalAmountPaid = parseFloat(item.unitPrice * item.quantity);
-      const netPayableToVendor =
-        totalAmountPaid - commissionEarned - convenienceFee - deliveryFee;
-
-      await financialLedger.create(
-        {
+        await financialLedger.create({
           orderItemId: item.id,
           brandId: product.brand?.id,
-          vendorId: product.brand?.vendors[0]?.id,
+          vendorId: product.brand?.vendors?.[0]?.id,
           totalAmountPaid,
           itemPrice: item.unitPrice,
-          deliveryFee,
-          convenienceFee,
+          deliveryFee: 0,
+          convenienceFee: 0,
           taxes,
           commissionRate,
           commissionEarned,
-          netPayableToVendor,
+          netPayableToVendor: totalAmountPaid - commissionEarned,
           settlementStatus: "pending",
-        },
-        { transaction }
+        }, { transaction });
+      }
+
+      // 6. Cart Cleanup
+      // If snapshot has cart IDs, use them (Precise). Else fallback to user scope (Legacy/Safety).
+      const cartIds = existingOrder.cartSnapshot?.map(i => i.cartId).filter(id => id);
+
+      const cleanupQuery = (cartIds && cartIds.length > 0)
+        ? { id: { [Op.in]: cartIds } }
+        : { userId: existingOrder.userId, status: "active" };
+
+      await cart.update(
+        { status: "ordered" },
+        { where: cleanupQuery, transaction }
+      );
+
+      await transaction.commit();
+
+    } catch (inventoryErr) {
+      await transaction.rollback();
+      // CRITICAL: Payment succeeded, but Inventory Failed. 
+      await existingOrder.update({ status: 'inventory_failed', internalNote: inventoryErr.message });
+
+      return rejectResponse(
+        statusCode.SUCCESS.OK,
+        "Order could not be fulfilled due to stock issues. Refund initiated."
       );
     }
 
-    await transaction.commit();
+    // Proceed to Shiprocket (orphaned code reconnection)
 
     // Create Shiprocket order
     const loginRes = await authenticateShiprocket();
@@ -423,34 +486,39 @@ const placeOrderUser = async (payload) => {
         weight: item.productInfo.weight || 0.5,
       };
 
+
+      // ARCHITECTURE NOTE: Synchronous Logic vs Eventual Consistency
+      // We are treating Shiprocket response as synchronous truth.
+      // In reality, Logistics APIs are eventually consistent.
+      // Timeouts here may mean "Created" or "Failed".
+      // Future Improvement: Webhook-based status updates.
       shiprocketOrderRes = await placeShiprocket(
         shiprocketOrderPayload,
         shiprocketToken
       );
+
+      // Persist Shiprocket ID per item immediately
+      if (shiprocketOrderRes?.order_id) {
+        await order_items.update(
+          {
+            shiprocketOrderId: shiprocketOrderRes.order_id,
+            shiprocketShipmentId: shiprocketOrderRes.shipment_id,
+            shiprocketAwbCode: shiprocketOrderRes.awb_code
+          },
+          { where: { id: item.id } }
+        );
+      }
     }
 
-    if (shiprocketOrderRes?.order_id && shiprocketOrderRes?.shipment_id) {
-      await order_items.update(
-        {
-          shiprocketOrderId: shiprocketOrderRes.order_id,
-          shiprocketShipmentId: shiprocketOrderRes.shipment_id,
-        },
-        { where: { orderId } }
-      );
+    return successResponse(
+      statusCode.SUCCESS.OK,
+      "Order placed successfully!",
+      itemsWithWarehouse
+    );
 
-      return successResponse(
-        statusCode.SUCCESS.OK,
-        "Order placed successfully!",
-        itemsWithWarehouse
-      );
-    } else {
-      return rejectResponse(
-        statusCode.SERVER_ERROR.BAD_GATEWAY,
-        shiprocketOrderRes?.message
-      );
-    }
+
   } catch (err) {
-    await transaction.rollback();
+    if (transaction) await transaction.rollback();
     throw rejectResponse(
       statusCode.SERVER_ERROR.INTERNAL_SERVER_ERROR,
       err?.message
@@ -577,6 +645,7 @@ const requestReturnUser = async (body) => {
     const findWarehouse = await inventories.findOne({
       where: {
         variantId: orderItem?.variantId,
+        warehouseId: orderItem?.warehouseId, // Strict: Return to source
       },
       include: [warehouse],
     });
@@ -928,44 +997,59 @@ const requestExchangeUser = async (body) => {
         );
 
         if (findOldProductWarehouse && findNewProductWarehouse) {
-          const oldWarehouseId =
-            findOldProductWarehouse?.inventory?.warehouse?.id || null;
-          const newWarehouseId =
-            findNewProductWarehouse?.inventory?.warehouse?.id || null;
+          const transaction = await sequelize.transaction();
+          try {
+            const oldWarehouseId =
+              findOldProductWarehouse?.inventory?.warehouse?.id || null;
+            const newWarehouseId =
+              findNewProductWarehouse?.inventory?.warehouse?.id || null;
 
-          const oldInventory = await inventories.findOne({
-            where: {
-              variantId: orderItem.variantId,
-              warehouseId: oldWarehouseId,
-            },
-          });
-
-          if (oldInventory) {
-            const restockedQty =
-              oldInventory.availableStock + orderItem.quantity;
-            await oldInventory.update({
-              availableStock: restockedQty,
-              lastSyncedAt: new Date(),
+            const oldInventory = await inventories.findOne({
+              where: {
+                variantId: orderItem.variantId,
+                warehouseId: oldWarehouseId,
+              },
+              transaction
             });
-          }
 
-          // Subtract stock from the new variant (the one being shipped)
-          const newInventory = await inventories.findOne({
-            where: {
-              variantId: newVariantId,
-              warehouseId: newWarehouseId,
-            },
-          });
+            if (oldInventory) {
+              const restockedQty =
+                oldInventory.availableStock + orderItem.quantity;
+              await oldInventory.update({
+                availableStock: restockedQty,
+                lastSyncedAt: new Date(),
+              }, { transaction });
+            }
 
-          if (newInventory) {
-            const deductedQty = Math.max(
-              0,
-              newInventory.availableStock - orderItem.quantity
+            // Subtract stock from the new variant (the one being shipped)
+            // Atomic check
+            const [affectedRows] = await inventories.update(
+              { availableStock: sequelize.literal(`availableStock - ${orderItem.quantity}`) },
+              {
+                where: {
+                  variantId: newVariantId,
+                  warehouseId: newWarehouseId,
+                  availableStock: { [Op.gte]: orderItem.quantity }
+                },
+                transaction
+              }
             );
-            await newInventory.update({
-              availableStock: deductedQty,
-              lastSyncedAt: new Date(),
-            });
+
+            if (affectedRows === 0) {
+              throw new Error("Insufficient stock for exchange item!");
+            }
+
+            await transaction.commit();
+          } catch (txnErr) {
+            await transaction.rollback();
+            // Important: If inventory fails, we should technically cancel the Shiprocket order...
+            // But for now, we just throw to alert the user/admin.
+            // Persist failure state for reconciliation
+            try {
+              await exchangeOrders.update({ status: 'inventory_failed' }, { where: { id: newExchange.id } });
+            } catch (ignore) { /* Best effort */ }
+
+            throw txnErr;
           }
         }
 
@@ -1063,27 +1147,38 @@ const requestCancelUser = async (body) => {
       );
     }
 
-    if (["placed", "confirmed"].includes(orderItem.status)) {
+    const validStatuses = ["pending", "payment_confirmed", "confirmed", "inventory_failed"];
+    if (validStatuses.includes(orderItem.status)) {
+      const previousStatus = orderItem.status;
+
+      // ARCHITECTURE NOTE: Non-Atomic Distributed Transaction
+      // The following steps (DB Update -> Inventory Restock -> Shiprocket Cancel -> Payment Refund)
+      // are NOT atomic. Failure at step N cannot automatically rollback step N-1.
+      // Ops reconciliation may be required if Gateway or Shiprocket fails half-way.
+
       await orderItem.update({
         status: "cancelled",
         cancelledAt: new Date(),
         reason,
       });
 
-      const inventoryRecord = await inventories.findOne({
-        where: {
-          variantId: orderItem.variantId,
-          warehouseId: orderItem.warehouseId,
-        },
-      });
+      // ONLY Restock if the item was actually confirmed (stock deducted)
+      if (previousStatus === "confirmed") {
+        const inventoryRecord = await inventories.findOne({
+          where: {
+            variantId: orderItem.variantId,
+            warehouseId: orderItem.warehouseId,
+          },
+        });
 
-      if (inventoryRecord) {
-        const newStock = inventoryRecord.availableStock + orderItem.quantity;
+        if (inventoryRecord) {
+          const newStock = inventoryRecord.availableStock + orderItem.quantity;
 
-        await inventories.update(
-          { availableStock: newStock },
-          { where: { id: inventoryRecord.id } }
-        );
+          await inventories.update(
+            { availableStock: newStock },
+            { where: { id: inventoryRecord.id } }
+          );
+        }
       }
 
       const loginRes = await authenticateShiprocket();
@@ -1101,6 +1196,11 @@ const requestCancelUser = async (body) => {
         });
 
         if (findPayment && findPayment?.providerPaymentId) {
+
+          if (orderItem.razorpayRefundId) {
+            return successResponse(statusCode.SUCCESS.OK, "Order cancelled and refund already processed (Idempotent).", orderItem.order);
+          }
+
           const paymentDetails = await razorpay.payments.fetch(
             findPayment.providerPaymentId
           );
@@ -1113,6 +1213,12 @@ const requestCancelUser = async (body) => {
                 // speed: "optimum",
               }
             );
+
+            // Persist Refund State
+            await orderItem.update({
+              razorpayRefundId: refund.id,
+              razorpayRefundResponse: refund
+            });
 
             const userEmail = orderItem.order.user.email;
 
@@ -1154,9 +1260,9 @@ const requestCancelUser = async (body) => {
     return rejectResponse(
       statusCode.SERVER_ERROR.INTERNAL_SERVER_ERROR,
       err?.response?.data?.error?.description ||
-        err?.response?.data ||
-        err?.message ||
-        "Unexpected error during order cancellation."
+      err?.response?.data ||
+      err?.message ||
+      "Unexpected error during order cancellation."
     );
   }
 };

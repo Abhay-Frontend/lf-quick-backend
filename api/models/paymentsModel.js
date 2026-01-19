@@ -17,6 +17,14 @@ const payments = sequelize.define("payments", {
   providerOrderId: { type: DataTypes.STRING, allowNull: true }, // Razorpay order_id
   providerSignature: { type: DataTypes.STRING, allowNull: true }, // Razorpay order_id
   refundId: { type: DataTypes.STRING, allowNull: true }, // Razorpay refund id
+}, {
+  indexes: [
+    {
+      unique: true,
+      fields: ["provider", "providerPaymentId"],
+      name: "unique_payment_provider_id"
+    }
+  ]
 });
 
 payments.belongsTo(orders, { foreignKey: "orderId" });

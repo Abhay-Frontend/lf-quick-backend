@@ -119,9 +119,8 @@ Use this to valid the **Response Shape**. The payload must be **Lightweight**.
 ## 🛠️ 5. Troubleshooting
 
 **"I see no products?"**
-1.  Did you run `node scripts/data-fixes/seedScaleData.js`?
-2.  Is your Auth Token valid?
-3.  Are the Products `isActive: true`?
+1.  Is your Auth Token valid?
+2.  Are the Products `isActive: true`?
 
 **"I see duplicates?"**
 *   The API uses `distinct: true` on the main query. You should see Unique Products.

@@ -8,7 +8,9 @@ const order_items = sequelize.define("order_items", {
   orderId: { type: DataTypes.INTEGER, allowNull: false },
   productId: { type: DataTypes.INTEGER, allowNull: false },
   variantId: { type: DataTypes.INTEGER, allowNull: true },
-  warehouseId: { type: DataTypes.INTEGER, allowNull: true },
+
+  // Phase 4: Strict Inventory Source
+  warehouseId: { type: DataTypes.INTEGER, allowNull: false },
 
   // Quantity & Pricing
   quantity: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1 },

@@ -14,7 +14,7 @@ const { statusCode } = require("../utils/statusCode");
 
 const getServiceableBrands = async (req, res) => {
   try {
-    const rawCity = req.query.city;
+    const rawCity = typeof req.query.city === "string" ? req.query.city : null;
     const result = await getServiceableBrandsService(rawCity);
     return res.status(result.status).json(result);
   } catch (err) {
@@ -27,7 +27,9 @@ const getServiceableBrands = async (req, res) => {
 
 const getServiceableProducts = async (req, res) => {
   try {
-    const { city, page, limit } = req.query;
+    const city = typeof req.query.city === "string" ? req.query.city : null;
+    const { page, limit } = req.query;
+
     if (!city) {
       return res.status(statusCode.CLIENT_ERROR.BAD_REQUEST).json(
         rejectResponse(statusCode.CLIENT_ERROR.BAD_REQUEST, "City is required")

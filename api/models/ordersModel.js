@@ -11,6 +11,20 @@ const orders = sequelize.define("orders", {
 
   payoutId: { type: DataTypes.STRING, allowNull: true },
 
+  status: {
+    type: DataTypes.ENUM(
+      "pending",
+      "payment_confirmed",
+      "confirmed",
+      "shipped",
+      "delivered",
+      "cancelled",
+      "inventory_failed",
+      "payment_failed"
+    ),
+    defaultValue: "pending",
+  },
+
   // Quick Commerce
   fulfillmentMode: {
     type: DataTypes.ENUM("standard", "quick"),
@@ -43,6 +57,13 @@ const orders = sequelize.define("orders", {
 
   // Admin
   internalNote: { type: DataTypes.TEXT, allowNull: true },
+
+  // Phase 4.6: Audit Trail
+  cartSnapshot: {
+    type: DataTypes.JSONB,
+    allowNull: true, // Populated during order creation
+    comment: "Immutable snapshot of cart items at checkout",
+  },
 });
 
 // sequelize
